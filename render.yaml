@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: dazika-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot_tiktok_video.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.0
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: OWNER_USERNAME
+        value: Yamolte
+      - key: CHANNEL_ID
+        value: "-1003877535418"
+      - key: CHANNEL_URL
+        value: https://t.me/worlika
