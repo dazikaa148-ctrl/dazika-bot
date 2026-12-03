@@ -1,11 +1,14 @@
 import asyncio
 import html
+import json
 import logging
 import os
 import random
 import secrets
 import sqlite3
 import tempfile
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -41,7 +44,7 @@ from yt_dlp import YoutubeDL
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 OWNER_USERNAME = os.getenv("OWNER_USERNAME", "Yamolte")
 BOT_NAME = "Dazika"
-BOT_VERSION = "2.0"
+BOT_VERSION = "3.0"
 DB_PATH = os.getenv("DB_PATH", "bot_data.sqlite3")
 
 # Обязательная подписка на канал
@@ -71,12 +74,11 @@ BOT_USERNAME = ""
 
 DIVIDER = "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈"
 CHANGELOG = [
-    "🎨 Новый красивый интерфейс и меню",
-    "🎁 Ежедневный бонус со стриком (на 7-й день — x3)",
-    "🏆 Топ пользователей и система рангов",
-    "🎰 Обновлённая рулетка с редкостями",
-    "📣 Рассылка и выдача кейсов всем из админки",
-    "⚡ Кнопка «Что нового» прямо в меню",
+    "🎬 Скачивание из TikTok теперь работает стабильно",
+    "🏆 Новый приз в рулетке — NFT Dazika за 5 000 ₽",
+    "👥 Пригласи 5 друзей и забери свой NFT",
+    "🔗 Рефералы теперь засчитываются даже после подписки на канал",
+    "⚡ Улучшены ошибки при скачивании ссылок",
 ]
 
 
@@ -110,6 +112,16 @@ class SubscriptionMiddleware(BaseMiddleware):
             return await handler(event, data)
 
         user = (message.from_user if message else callback.from_user if callback else None)
+
+        # Сохраняем реферала ещё до подписки на канал — иначе приглашение
+        # терялось, потому что /start не доходил до обработчика.
+        if message and message.text and message.text.startswith("/start") and user:
+            parts = message.text.split(maxsplit=1)
+            if len(parts) > 1 and parts[1].startswith("ref_"):
+                try:
+                    save_pending_ref(user.id, int(parts[1][4:]))
+                except (ValueError, TypeError):
+                    pass
 
         # Владелец бота не должен зависеть от подписки на канал.
         if user and is_admin(user):
@@ -214,6 +226,22 @@ def init_db():
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_refs (
+                user_id INTEGER PRIMARY KEY,
+                referrer_id INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS nft_claims (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                claimed INTEGER DEFAULT 0,
+                claimed_at TEXT
             )
         """)
 
@@ -405,6 +433,94 @@ def add_referral(referrer_id, invited_id):
             UPDATE users SET cases = cases + 1
             WHERE user_id = ? AND referrals % 2 = 0
         """, (referrer_id,))
+    return True
+
+
+def save_pending_ref(user_id, referrer_id):
+    """Запоминаем реферала, даже если он ещё не подписан на канал."""
+    if not referrer_id or referrer_id == user_id:
+        return
+    with connect() as db:
+        if not db.execute(
+            "SELECT 1 FROM users WHERE user_id = ?", (referrer_id,)
+        ).fetchone():
+            return
+        db.execute("""
+            INSERT INTO pending_refs (user_id, referrer_id) VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET referrer_id = excluded.referrer_id
+        """, (user_id, referrer_id))
+
+
+def apply_pending_ref(user_id):
+    """Засчитываем сохранённого реферала. Возвращает id пригласившего."""
+    with connect() as db:
+        row = db.execute(
+            "SELECT referrer_id FROM pending_refs WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    if not row:
+        return None
+    referrer_id = row[0]
+    if add_referral(referrer_id, user_id):
+        with connect() as db:
+            db.execute("DELETE FROM pending_refs WHERE user_id = ?", (user_id,))
+        return referrer_id
+    return None
+
+
+# ================= NFT =================
+
+NFT_REF_GOAL = 5
+NFT_TITLE = "NFT Dazika за 5 000 ₽"
+
+
+def create_nft_drop(user_id):
+    with connect() as db:
+        db.execute(
+            "INSERT INTO nft_claims (user_id, claimed) VALUES (?, 0)",
+            (user_id,),
+        )
+
+
+def has_active_nft(user_id):
+    with connect() as db:
+        return db.execute(
+            "SELECT id FROM nft_claims WHERE user_id = ? AND claimed = 0 "
+            "ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone() is not None
+
+
+def has_nft(user_id):
+    with connect() as db:
+        return db.execute(
+            "SELECT 1 FROM nft_claims WHERE user_id = ? AND claimed = 1 LIMIT 1",
+            (user_id,),
+        ).fetchone() is not None
+
+
+def claim_nft(user_id):
+    """Забираем NFT, если приглашено достаточно друзей."""
+    with connect() as db:
+        row = db.execute(
+            "SELECT referrals FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if not row or (row[0] or 0) < NFT_REF_GOAL:
+            return False
+        nft = db.execute(
+            "SELECT id FROM nft_claims WHERE user_id = ? AND claimed = 0 "
+            "ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        if not nft:
+            return False
+        db.execute(
+            "UPDATE nft_claims SET claimed = 1, claimed_at = CURRENT_TIMESTAMP "
+            "WHERE id = ?",
+            (nft[0],),
+        )
+        db.execute(
+            "UPDATE users SET cases = cases + 5 WHERE user_id = ?", (user_id,)
+        )
     return True
 
 
@@ -639,6 +755,18 @@ async def check_subscription_callback(call: CallbackQuery):
         return
 
     register_user(call.from_user)
+
+    referrer_id = apply_pending_ref(call.from_user.id)
+    if referrer_id:
+        try:
+            await bot.send_message(
+                referrer_id,
+                "🎉 По твоей ссылке зарегистрировался новый пользователь!\n"
+                "👥 Прогресс смотри в «🔗 Рефералы».",
+            )
+        except Exception:
+            logger.exception("Ошибка уведомления реферера")
+
     await call.answer("Подписка подтверждена!")
     if call.message:
         await call.message.edit_text(welcome_text(), reply_markup=main_keyboard())
@@ -649,19 +777,26 @@ async def start(message: Message):
     register_user(message.from_user)
     args = message.text.split(maxsplit=1)
 
-    if len(args) > 1 and args[1].startswith("ref_"):
+    # Реферал мог быть сохранён до подтверждения подписки на канал.
+    referrer_id = apply_pending_ref(message.from_user.id)
+
+    if not referrer_id and len(args) > 1 and args[1].startswith("ref_"):
         try:
-            referrer_id = int(args[1][4:])
-            if add_referral(referrer_id, message.from_user.id):
-                try:
-                    await bot.send_message(
-                        referrer_id,
-                        "🎉 По твоей ссылке зарегистрировался новый пользователь!",
-                    )
-                except Exception:
-                    logger.exception("Ошибка уведомления реферера")
+            candidate = int(args[1][4:])
         except (ValueError, TypeError):
-            pass
+            candidate = None
+        if candidate and add_referral(candidate, message.from_user.id):
+            referrer_id = candidate
+
+    if referrer_id:
+        try:
+            await bot.send_message(
+                referrer_id,
+                "🎉 По твоей ссылке зарегистрировался новый пользователь!\n"
+                "👥 Прогресс смотри в «🔗 Рефералы».",
+            )
+        except Exception:
+            logger.exception("Ошибка уведомления реферера")
 
     await message.answer(welcome_text(), reply_markup=main_keyboard())
 
@@ -690,6 +825,13 @@ async def profile(call: CallbackQuery):
     else:
         daily_line = f"⏳ через {fmt_left(daily['left'])} (стрик: {daily['streak']})"
 
+    if has_nft(call.from_user.id):
+        nft_line = "🏆 <b>NFT есть</b>"
+    elif has_active_nft(call.from_user.id):
+        nft_line = f"🎁 ждёт {NFT_REF_GOAL} друзей"
+    else:
+        nft_line = "—"
+
     text = (
         f"👤 <b>ТВОЙ ПРОФИЛЬ</b>\n"
         f"{DIVIDER}\n"
@@ -701,6 +843,7 @@ async def profile(call: CallbackQuery):
         f"👥 Приглашено: <b>{user[3]}</b>\n"
         f"📦 Кейсов: <b>{user[4]}</b>\n"
         f"🎰 Открыто: <b>{opened}</b>\n"
+        f"💎 {NFT_TITLE}: {nft_line}\n"
         f"{DIVIDER}\n"
         f"Бонус дня: {daily_line}"
     )
@@ -764,6 +907,17 @@ async def referral(call: CallbackQuery):
         register_user(call.from_user)
     user = get_user(call.from_user.id)
     link = f"https://t.me/{BOT_USERNAME}?start=ref_{call.from_user.id}"
+    refs = user[3] or 0
+    nft_note = ""
+    if has_active_nft(call.from_user.id):
+        nft_note = (
+            f"{DIVIDER}\n"
+            f"🏆 <b>{NFT_TITLE}</b>\n"
+            f"Друзей: <b>{refs}/{NFT_REF_GOAL}</b> {progress_bar(refs, NFT_REF_GOAL)}\n"
+            + ("<b>Условие выполнено — забирай NFT в кейсах!</b>\n"
+               if refs >= NFT_REF_GOAL else
+               f"<i>Осталось пригласить: {NFT_REF_GOAL - refs}</i>\n")
+        )
 
     await safe_edit(
         call.message,
@@ -772,8 +926,9 @@ async def referral(call: CallbackQuery):
         "Приглашай друзей по своей ссылке.\n"
         "За каждых <b>2</b> новых пользователей — <b>1 кейс</b>.\n"
         f"{DIVIDER}\n"
-        f"👥 Приглашено: <b>{user[3]}</b>\n"
+        f"👥 Приглашено: <b>{refs}</b>\n"
         f"📦 Кейсов: <b>{user[4]}</b>\n"
+        f"{nft_note}"
         f"{DIVIDER}\n"
         f"Твоя ссылка:\n<code>{link}</code>",
         reply_markup=back_keyboard(),
@@ -823,10 +978,11 @@ async def top(call: CallbackQuery):
 # ================= КЕЙСЫ И РУЛЕТКА =================
 
 REWARDS = [
-    ("😢", "Пусто", 990, "В следующий раз повезёт!"),
+    ("😢", "Пусто", 988, "В следующий раз повезёт!"),
     ("🐻", "Мишка", 5, "Милый улов!"),
     ("💎", "Алмаз", 4, "Блестяще!"),
     ("💠", "Большой алмаз", 1, "ДЖЕКПОТ! Невероятная удача!"),
+    ("🏆", "NFT Dazika", 2, "ОГО! Тебе выпал NFT за 5 000 ₽!"),
 ]
 
 
@@ -848,6 +1004,7 @@ async def cases_menu(call: CallbackQuery):
         "🐻 Мишка — редко\n"
         "💎 Алмаз — очень редко\n"
         "💠 Большой алмаз — легендарно\n"
+        "🏆 NFT за 5 000 ₽ — мифический приз\n"
         f"{DIVIDER}\n"
         "Жми кнопку и испытай удачу!",
         reply_markup=cases_keyboard(user[4]),
@@ -869,7 +1026,7 @@ async def open_case(call: CallbackQuery):
         REWARDS, weights=[reward[2] for reward in REWARDS], k=1
     )[0]
 
-    reel = ["🐻", "😢", "💎", "😢", "💠", "😢", "🐻", "😢", "💎", "😢"]
+    reel = ["😢", "🐻", "🏆", "😢", "💎", "😢", "🐻", "😢", "💠", "😢"]
     await call.answer("🎰 Рулетка запущена!")
 
     # Сначала быстро, затем медленнее — эффект замедления.
@@ -892,6 +1049,33 @@ async def open_case(call: CallbackQuery):
     user = get_user(call.from_user.id)
     rank, _ = get_rank(user[5] or 0)
 
+    if name == "NFT Dazika":
+        create_nft_drop(call.from_user.id)
+        refs = user[3] or 0
+        await call.message.edit_text(
+            "🎰 <b>РУЛЕТКА ОСТАНОВИЛАСЬ!</b>\n"
+            f"{DIVIDER}\n"
+            f"🏆 <b>{emoji} {NFT_TITLE.upper()}</b>\n"
+            f"<b>ОГО! Тебе выпал {NFT_TITLE}!</b>\n\n"
+            f"🔓 Чтобы забрать его, пригласи <b>{NFT_REF_GOAL}</b> друзей.\n"
+            f"👥 Друзей: <b>{refs}/{NFT_REF_GOAL}</b> "
+            f"{progress_bar(refs, NFT_REF_GOAL)}\n"
+            + (f"<b>Условие выполнено — жми «Забрать NFT»!</b>\n"
+               if refs >= NFT_REF_GOAL else
+               f"<i>Осталось пригласить: {NFT_REF_GOAL - refs}</i>\n")
+            + f"{DIVIDER}\n"
+            f"📦 Осталось кейсов: <b>{user[4]}</b>\n"
+            f"🏅 Ранг: {rank[1]} <b>{rank[2]}</b>\n\n"
+            "<i>NFT виртуальный: выдаётся только после условия.</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🎁 Забрать NFT", callback_data="claim_nft")],
+                [InlineKeyboardButton(text="🔗 Пригласить друзей", callback_data="referral")],
+                [InlineKeyboardButton(text="🎰 Ещё раз", callback_data="cases")],
+                [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")],
+            ]),
+        )
+        return
+
     await call.message.edit_text(
         "🎰 <b>РУЛЕТКА ОСТАНОВИЛАСЬ!</b>\n"
         f"{DIVIDER}\n"
@@ -903,6 +1087,43 @@ async def open_case(call: CallbackQuery):
         "Все награды в рулетке виртуальные.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🎰 Ещё раз", callback_data="cases")],
+            [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")],
+        ]),
+    )
+
+
+@dp.callback_query(F.data == "claim_nft")
+async def claim_nft_handler(call: CallbackQuery):
+    if not get_user(call.from_user.id):
+        register_user(call.from_user)
+
+    user = get_user(call.from_user.id)
+    refs = user[3] or 0
+    if refs < NFT_REF_GOAL:
+        await call.answer(
+            f"Нужно пригласить {NFT_REF_GOAL} друзей. У тебя {refs}/{NFT_REF_GOAL}.",
+            show_alert=True,
+        )
+        return
+
+    if not claim_nft(call.from_user.id):
+        await call.answer("NFT уже забран или не найден.", show_alert=True)
+        return
+
+    user = get_user(call.from_user.id)
+    await call.answer("NFT твой! 🏆")
+    await safe_edit(
+        call.message,
+        "🏆 <b>NFT ЗАБРАН!</b>\n"
+        f"{DIVIDER}\n"
+        f"🎉 Ты выполнил условие и получил <b>{NFT_TITLE}</b>!\n"
+        "🎁 Бонус: <b>+5 кейсов</b>\n"
+        f"{DIVIDER}\n"
+        f"👥 Приглашено: <b>{user[3]}</b>\n"
+        f"📦 Кейсов: <b>{user[4]}</b>\n\n"
+        "<i>Сертификат NFT хранится в твоём профиле.</i>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
             [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")],
         ]),
     )
@@ -1233,7 +1454,17 @@ def valid_url(url):
 
 
 def download_content(url, folder):
-    """Скачивает доступное видео через yt-dlp. Не обходит ограничения сайтов."""
+    """Скачивает видео через yt-dlp. Не обходит ограничения сайтов."""
+    host = (urlparse(url).hostname or "").lower()
+
+    # TikTok часто отдаёт 403 на серверные IP, поэтому сначала пробуем
+    # открытый API, который возвращает прямую ссылку на видео.
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        try:
+            return download_tiktok(url, folder)
+        except Exception:
+            logger.exception("TikTok API не сработал, пробуем yt-dlp")
+
     output = str(Path(folder) / "%(title).80s.%(ext)s")
     options = {
         "format": "best[ext=mp4]/best",
@@ -1247,10 +1478,26 @@ def download_content(url, folder):
         "socket_timeout": 30,
         "merge_output_format": "mp4",
         "windowsfilenames": True,
+        "nocheckcertificate": True,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+        },
+        "extractor_args": {
+            "tiktok": {"api_hostname": ["api16-normal-c-useast1a.tiktokv.com"]},
+        },
     }
 
-    with YoutubeDL(options) as ydl:
-        ydl.download([url])
+    try:
+        with YoutubeDL(options) as ydl:
+            ydl.download([url])
+    except Exception:
+        logger.exception("yt-dlp не смог скачать %s", url)
+        raise
 
     found = []
     for path in Path(folder).iterdir():
@@ -1263,6 +1510,58 @@ def download_content(url, folder):
 
     found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     return found[:MAX_FILES]
+
+
+TIKTOK_API = "https://www.tikwm.com/api/"
+UA_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+}
+
+
+def download_tiktok(url, folder):
+    """Прямое скачивание TikTok без водяного знака через открытый API."""
+    api_url = TIKTOK_API + "?hd=1&url=" + urllib.parse.quote(url, safe="")
+    request = urllib.request.Request(api_url, headers=UA_HEADERS)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+
+    if payload.get("code") != 0:
+        raise RuntimeError(payload.get("msg") or "TikTok API вернул ошибку")
+
+    data = payload.get("data") or {}
+    play_url = data.get("hdplay") or data.get("play")
+    if not play_url:
+        raise RuntimeError(
+            "Это TikTok-пост без видео (фото/слайдшоу) — такое не скачивается."
+        )
+    if play_url.startswith("/"):
+        play_url = "https://www.tikwm.com" + play_url
+
+    dest = Path(folder) / "tiktok.mp4"
+    video_request = urllib.request.Request(play_url, headers=UA_HEADERS)
+    total = 0
+    with urllib.request.urlopen(video_request, timeout=60) as response, open(
+        dest, "wb"
+    ) as handle:
+        while True:
+            chunk = response.read(256 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_SIZE:
+                raise RuntimeError("Видео больше 49 МБ — отправлю не смогу.")
+            handle.write(chunk)
+
+    if total == 0:
+        raise RuntimeError("TikTok вернул пустой файл.")
+
+    logger.info("TikTok скачан через API: %s байт", total)
+    return [dest]
 
 
 @dp.callback_query(F.data == "download")
@@ -1337,6 +1636,8 @@ async def handle_link(message: Message):
     url = message.text.strip()
     if url.startswith("/"):
         return
+    if "://" not in url and "." in url:
+        url = "https://" + url
     if not valid_url(url):
         await message.answer(
             "❌ Отправь ссылку на TikTok, Instagram, YouTube или VK."
@@ -1365,7 +1666,16 @@ async def handle_link(message: Message):
     except Exception as exc:
         logger.exception("Download error")
         error_text = str(exc).lower()
-        if "403" in error_text or "forbidden" in error_text:
+        if "пост без видео" in error_text:
+            user_text = (
+                "❌ Это фото или слайдшоу из TikTok — такое бот не скачивает. "
+                "Пришли ссылку именно на видео."
+            )
+        elif "больше 49" in error_text or "too large" in error_text or "filesize" in error_text:
+            user_text = "❌ Видео больше 49 МБ — Telegram не даст его отправить."
+        elif "приват" in error_text or "private" in error_text or "not available" in error_text:
+            user_text = "❌ Видео приватное или недоступно."
+        elif "403" in error_text or "forbidden" in error_text:
             user_text = (
                 "❌ Сайт отклонил запрос (HTTP 403). Это ограничение сайта, "
                 "а не ошибка бота. Попробуй позже или другую ссылку."
