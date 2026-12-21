@@ -44,7 +44,7 @@ from yt_dlp import YoutubeDL
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 OWNER_USERNAME = os.getenv("OWNER_USERNAME", "Yamolte")
 BOT_NAME = "Dazika"
-BOT_VERSION = "3.0"
+BOT_VERSION = "4.0"
 DB_PATH = os.getenv("DB_PATH", "bot_data.sqlite3")
 
 # Обязательная подписка на канал
@@ -74,11 +74,11 @@ BOT_USERNAME = ""
 
 DIVIDER = "┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈"
 CHANGELOG = [
-    "🎬 Скачивание из TikTok теперь работает стабильно",
-    "🏆 Новый приз в рулетке — NFT Dazika за 5 000 ₽",
-    "👥 Пригласи 5 друзей и забери свой NFT",
-    "🔗 Рефералы теперь засчитываются даже после подписки на канал",
-    "⚡ Улучшены ошибки при скачивании ссылок",
+    "🎄 Новогоднее обновление: снежинки и магазин",
+    "❄️ Снежинки капают за кейсы, друзей и бонус дня",
+    "🛒 Магазин: 5 ❄️ → кейс, 30 ❄️ → NFT Dazika",
+    "🎁 Новые призы в рулетке: Снежинка и Подарок Деда Мороза",
+    "🎟 Промокод DAZIKA2027 — 3 кейса каждому",
 ]
 
 
@@ -251,6 +251,7 @@ def init_db():
             ("opened", "ALTER TABLE users ADD COLUMN opened INTEGER DEFAULT 0"),
             ("daily_streak", "ALTER TABLE users ADD COLUMN daily_streak INTEGER DEFAULT 0"),
             ("last_daily", "ALTER TABLE users ADD COLUMN last_daily TEXT"),
+            ("snow", "ALTER TABLE users ADD COLUMN snow INTEGER DEFAULT 0"),
         ):
             if column not in user_columns:
                 db.execute(ddl)
@@ -272,7 +273,7 @@ def get_user(user_id):
     with connect() as db:
         return db.execute("""
             SELECT user_id, username, first_name, referrals, cases, opened,
-                   daily_streak, last_daily
+                   daily_streak, last_daily, snow
             FROM users WHERE user_id = ?
         """, (user_id,)).fetchone()
 
@@ -390,8 +391,8 @@ def claim_daily(user_id):
 
         bonus = 1 + (2 if streak % 7 == 0 else 0)
         db.execute(
-            "UPDATE users SET cases = cases + ?, last_daily = ?, daily_streak = ? "
-            "WHERE user_id = ?",
+            "UPDATE users SET cases = cases + ?, snow = COALESCE(snow, 0) + 1, "
+            "last_daily = ?, daily_streak = ? WHERE user_id = ?",
             (bonus, now.isoformat(timespec="seconds"), streak, user_id),
         )
     return {"ok": True, "bonus": bonus, "streak": streak}
@@ -426,7 +427,8 @@ def add_referral(referrer_id, invited_id):
             return False
 
         db.execute("""
-            UPDATE users SET referrals = referrals + 1
+            UPDATE users SET referrals = referrals + 1,
+                             snow = COALESCE(snow, 0) + 1
             WHERE user_id = ?
         """, (referrer_id,))
         db.execute("""
@@ -520,6 +522,62 @@ def claim_nft(user_id):
         )
         db.execute(
             "UPDATE users SET cases = cases + 5 WHERE user_id = ?", (user_id,)
+        )
+    return True
+
+
+# ================= СНЕЖИНКИ И МАГАЗИН =================
+
+SHOP_CASE_PRICE = 5
+SHOP_NFT_PRICE = 30
+
+
+def add_snow(user_id, amount):
+    if not amount:
+        return
+    with connect() as db:
+        db.execute(
+            "UPDATE users SET snow = COALESCE(snow, 0) + ? WHERE user_id = ?",
+            (amount, user_id),
+        )
+
+
+def get_snow(user_id):
+    with connect() as db:
+        row = db.execute(
+            "SELECT snow FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return (row[0] or 0) if row else 0
+
+
+def buy_case_for_snow(user_id):
+    with connect() as db:
+        cur = db.execute(
+            "UPDATE users SET snow = snow - ?, cases = cases + 1 "
+            "WHERE user_id = ? AND COALESCE(snow, 0) >= ?",
+            (SHOP_CASE_PRICE, user_id, SHOP_CASE_PRICE),
+        )
+        return cur.rowcount == 1
+
+
+def buy_nft_for_snow(user_id):
+    with connect() as db:
+        if db.execute(
+            "SELECT 1 FROM nft_claims WHERE user_id = ? AND claimed = 1 LIMIT 1",
+            (user_id,),
+        ).fetchone():
+            return False
+        cur = db.execute(
+            "UPDATE users SET snow = snow - ? "
+            "WHERE user_id = ? AND COALESCE(snow, 0) >= ?",
+            (SHOP_NFT_PRICE, user_id, SHOP_NFT_PRICE),
+        )
+        if cur.rowcount != 1:
+            return False
+        db.execute(
+            "INSERT INTO nft_claims (user_id, claimed, claimed_at) "
+            "VALUES (?, 1, CURRENT_TIMESTAMP)",
+            (user_id,),
         )
     return True
 
@@ -640,6 +698,19 @@ def toggle_promo(code):
     return bool(new_state)
 
 
+def ensure_public_promo():
+    """Новогодний промокод для всех — создаётся один раз."""
+    code = "DAZIKA2027"
+    with connect() as db:
+        row = db.execute("SELECT 1 FROM promos WHERE code = ?", (code,)).fetchone()
+        if row:
+            return
+        db.execute(
+            "INSERT INTO promos (code, cases, max_uses) VALUES (?, ?, ?)",
+            (code, 3, 1000),
+        )
+
+
 # ================= КЛАВИАТУРЫ =================
 
 def main_keyboard():
@@ -656,8 +727,11 @@ def main_keyboard():
             InlineKeyboardButton(text="🔗 Рефералы", callback_data="referral"),
             InlineKeyboardButton(text="🎟 Промокод", callback_data="activate_promo"),
         ],
-        [InlineKeyboardButton(text="📥 Скачать видео", callback_data="download")],
-        [InlineKeyboardButton(text="✨ Что нового", callback_data="changelog")],
+        [InlineKeyboardButton(text="🛒 Магазин за снежинки", callback_data="shop")],
+        [
+            InlineKeyboardButton(text="📥 Скачать видео", callback_data="download"),
+            InlineKeyboardButton(text="✨ Что нового", callback_data="changelog"),
+        ],
     ])
 
 
@@ -722,6 +796,7 @@ def menu_text():
         f"{DIVIDER}\n"
         "📥 Скачивание видео\n"
         "🎁 Кейсы и рулетка\n"
+        "🛒 Магазин за снежинки\n"
         "🔗 Реферальная система\n"
         "🎟 Промокоды и бонусы\n"
         f"{DIVIDER}\n"
@@ -735,6 +810,7 @@ def welcome_text():
         f"{DIVIDER}\n"
         "📥 Скачивай видео по ссылке\n"
         "🎁 Открывай кейсы и крути рулетку\n"
+        "🛒 Копи снежинки и обменивай в магазине\n"
         "🔗 Приглашай друзей и получай награды\n"
         "🎟 Активируй промокоды\n"
         "🎁 Не забывай про ежедневный бонус\n"
@@ -842,6 +918,7 @@ async def profile(call: CallbackQuery):
         f"🏅 Ранг: {rank_line}\n"
         f"👥 Приглашено: <b>{user[3]}</b>\n"
         f"📦 Кейсов: <b>{user[4]}</b>\n"
+        f"❄️ Снежинки: <b>{user[8] or 0}</b>\n"
         f"🎰 Открыто: <b>{opened}</b>\n"
         f"💎 {NFT_TITLE}: {nft_line}\n"
         f"{DIVIDER}\n"
@@ -883,6 +960,7 @@ async def daily_bonus(call: CallbackQuery):
         "🎁 <b>БОНУС ДНЯ ПОЛУЧЕН!</b>\n"
         f"{DIVIDER}\n"
         f"✨ Начислено: <b>+{result['bonus']} кейс(ов)</b>\n"
+        f"❄️ Снежинок: <b>+1</b> (всего {(user[8] or 0)})\n"
         f"🔥 Стрик: <b>{streak} дн.</b>\n"
         f"📦 Всего кейсов: <b>{user[4]}</b>\n"
         f"{DIVIDER}\n"
@@ -924,9 +1002,10 @@ async def referral(call: CallbackQuery):
         "🔗 <b>РЕФЕРАЛЬНАЯ СИСТЕМА</b>\n"
         f"{DIVIDER}\n"
         "Приглашай друзей по своей ссылке.\n"
-        "За каждых <b>2</b> новых пользователей — <b>1 кейс</b>.\n"
+        "За каждого друга — <b>1 ❄️</b>, за каждых <b>2</b> — <b>1 кейс</b>.\n"
         f"{DIVIDER}\n"
         f"👥 Приглашено: <b>{refs}</b>\n"
+        f"❄️ Снежинки: <b>{user[8] or 0}</b>\n"
         f"📦 Кейсов: <b>{user[4]}</b>\n"
         f"{nft_note}"
         f"{DIVIDER}\n"
@@ -978,8 +1057,10 @@ async def top(call: CallbackQuery):
 # ================= КЕЙСЫ И РУЛЕТКА =================
 
 REWARDS = [
-    ("😢", "Пусто", 988, "В следующий раз повезёт!"),
+    ("😢", "Пусто", 977, "В следующий раз повезёт!"),
     ("🐻", "Мишка", 5, "Милый улов!"),
+    ("❄️", "Снежинка", 8, "Морозная находка! +3 снежинки"),
+    ("🎁", "Подарок Деда Мороза", 3, "Внутри ещё один кейс! +1 кейс"),
     ("💎", "Алмаз", 4, "Блестяще!"),
     ("💠", "Большой алмаз", 1, "ДЖЕКПОТ! Невероятная удача!"),
     ("🏆", "NFT Dazika", 2, "ОГО! Тебе выпал NFT за 5 000 ₽!"),
@@ -1002,6 +1083,8 @@ async def cases_menu(call: CallbackQuery):
         "<b>Возможные награды:</b>\n"
         "😢 Пусто — очень часто\n"
         "🐻 Мишка — редко\n"
+        "❄️ Снежинка (+3 ❄️) — редко\n"
+        "🎁 Подарок Деда Мороза (+1 кейс) — редко\n"
         "💎 Алмаз — очень редко\n"
         "💠 Большой алмаз — легендарно\n"
         "🏆 NFT за 5 000 ₽ — мифический приз\n"
@@ -1046,6 +1129,14 @@ async def open_case(call: CallbackQuery):
         await asyncio.sleep(delay)
 
     mark_opened(call.from_user.id)
+    add_snow(call.from_user.id, 1)
+    extra_line = ""
+    if name == "Снежинка":
+        add_snow(call.from_user.id, 3)
+        extra_line = "\n❄️ Начислено: <b>+3 снежинки</b>"
+    elif name == "Подарок Деда Мороза":
+        give_cases(call.from_user.id, 1)
+        extra_line = "\n🎁 Возвращён <b>+1 кейс</b>"
     user = get_user(call.from_user.id)
     rank, _ = get_rank(user[5] or 0)
 
@@ -1080,9 +1171,11 @@ async def open_case(call: CallbackQuery):
         "🎰 <b>РУЛЕТКА ОСТАНОВИЛАСЬ!</b>\n"
         f"{DIVIDER}\n"
         f"🏆 <b>{emoji} {name}</b>\n"
-        f"<i>{flavor}</i>\n"
+        f"<i>{flavor}</i>"
+        f"{extra_line}\n"
         f"{DIVIDER}\n"
         f"📦 Осталось кейсов: <b>{user[4]}</b>\n"
+        f"❄️ Снежинки: <b>{user[8] or 0}</b>\n"
         f"🏅 Ранг: {rank[1]} <b>{rank[2]}</b>\n\n"
         "Все награды в рулетке виртуальные.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
@@ -1125,6 +1218,105 @@ async def claim_nft_handler(call: CallbackQuery):
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
             [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")],
+        ]),
+    )
+
+
+# ================= МАГАЗИН =================
+
+def shop_text(user_id):
+    snow = get_snow(user_id)
+    if has_nft(user_id):
+        nft_line = "🏆 NFT Dazika — <b>уже твой</b>"
+    else:
+        nft_line = f"🏆 NFT Dazika — <b>{SHOP_NFT_PRICE} ❄️</b>"
+    return (
+        "🛒 <b>МАГАЗИН DAZIKA</b>\n"
+        f"{DIVIDER}\n"
+        f"❄️ Твои снежинки: <b>{snow}</b>\n"
+        f"{DIVIDER}\n"
+        "<b>Товары:</b>\n"
+        f"📦 Кейс — <b>{SHOP_CASE_PRICE} ❄️</b>\n"
+        f"{nft_line}\n"
+        f"{DIVIDER}\n"
+        "<i>Снежинки дают за каждый открытый кейс, за друзей и за бонус дня.</i>"
+    )
+
+
+def shop_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"📦 Купить кейс ({SHOP_CASE_PRICE} ❄️)",
+            callback_data="shop_case",
+        )],
+        [InlineKeyboardButton(
+            text=f"🏆 Купить NFT ({SHOP_NFT_PRICE} ❄️)",
+            callback_data="shop_nft",
+        )],
+        [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")],
+    ])
+
+
+@dp.callback_query(F.data == "shop")
+async def shop(call: CallbackQuery):
+    if not get_user(call.from_user.id):
+        register_user(call.from_user)
+    await safe_edit(
+        call.message, shop_text(call.from_user.id), reply_markup=shop_keyboard()
+    )
+    await call.answer()
+
+
+@dp.callback_query(F.data == "shop_case")
+async def shop_case(call: CallbackQuery):
+    if not get_user(call.from_user.id):
+        register_user(call.from_user)
+    if not buy_case_for_snow(call.from_user.id):
+        snow = get_snow(call.from_user.id)
+        await call.answer(
+            f"Не хватает снежинок: нужно {SHOP_CASE_PRICE} ❄️, у тебя {snow}.",
+            show_alert=True,
+        )
+        return
+    await call.answer("Кейс куплен! 📦")
+    user = get_user(call.from_user.id)
+    await safe_edit(
+        call.message,
+        "📦 <b>Кейс куплен!</b>\n"
+        f"{DIVIDER}\n"
+        f"❄️ Осталось снежинок: <b>{get_snow(call.from_user.id)}</b>\n"
+        f"📦 Кейсов: <b>{(user[4] if user else 0)}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎁 Открыть кейсы", callback_data="cases")],
+            [InlineKeyboardButton(text="🛒 В магазин", callback_data="shop")],
+        ]),
+    )
+
+
+@dp.callback_query(F.data == "shop_nft")
+async def shop_nft(call: CallbackQuery):
+    if not get_user(call.from_user.id):
+        register_user(call.from_user)
+    if has_nft(call.from_user.id):
+        await call.answer("NFT Dazika уже в твоём профиле 🏆", show_alert=True)
+        return
+    if not buy_nft_for_snow(call.from_user.id):
+        snow = get_snow(call.from_user.id)
+        await call.answer(
+            f"Нужно {SHOP_NFT_PRICE} ❄️, у тебя {snow}.", show_alert=True
+        )
+        return
+    await call.answer("NFT Dazika твой! 🏆")
+    await safe_edit(
+        call.message,
+        "🏆 <b>NFT DAZIKA КУПЛЕН!</b>\n"
+        f"{DIVIDER}\n"
+        "🎉 Поздравляем, NFT теперь в твоём профиле!\n"
+        f"{DIVIDER}\n"
+        f"❄️ Осталось снежинок: <b>{get_snow(call.from_user.id)}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
+            [InlineKeyboardButton(text="🛒 В магазин", callback_data="shop")],
         ]),
     )
 
@@ -1739,6 +1931,7 @@ async def main():
         # Подарок прилетает только при обновлении версии, а не при каждом рестарте.
         if get_setting("last_version") != BOT_VERSION:
             count = give_cases_to_all(1)
+            ensure_public_promo()
             set_setting("last_version", BOT_VERSION)
             await broadcast(
                 f"🚀 <b>{BOT_NAME} обновился до v{BOT_VERSION}!</b>\n"
@@ -1747,8 +1940,12 @@ async def main():
                 "✨ <b>Что нового:</b>\n"
                 + "\n".join(CHANGELOG)
                 + f"\n{DIVIDER}\n"
+                "🎟 Промокод на <b>3 кейса</b> для всех: "
+                "<code>DAZIKA2027</code>\n"
+                "<i>Отправь <code>/activate DAZIKA2027</code> в чат с ботом.</i>\n"
                 "Загляни в меню 👇",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🛒 Магазин", callback_data="shop")],
                     [InlineKeyboardButton(text="🎁 Открыть кейсы", callback_data="cases")],
                     [InlineKeyboardButton(text="🌙 В меню", callback_data="menu")],
                 ]),
